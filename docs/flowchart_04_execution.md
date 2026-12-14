@@ -8,12 +8,12 @@
 flowchart LR
     count_quarantine["统计待隔离项数量\nQUARANTINE_WIN + QUARANTINE_MAC"]
     count_quarantine --> circuit_breaker{"任一端全部隔离\n或该端隔离比例 > 20% 且数量 > 5?"}
-    circuit_breaker -- 触发熔断 --> abort(["终止任务\n不执行操作"])
+    circuit_breaker -- 触发熔断 --> review["预览并复核，整端清空禁止执行，其他超限需输入总数确认"]
     circuit_breaker -- 未触发 --> proceed["通过发送 plan_ready 信号传递结果"]
 ```
 
 **熔断触发条件**：
-- 任一端待隔离文件数超过该端文件数 20% 且超过 5 个。
+- 任一端待隔离文件数超过该端文件数 20% 且超过 5 个时，按审核后的实际计划输入隔离总数确认。疑似移动仅供参考，不抵扣数量。
 - 任一端所有文件都将被隔离，即使只有一个文件也中止。
 
 旧配置中的 `max_count` 已停用。比例由 `max_ratio` 控制。目录遍历失败或远端扫描无输出时中止。两端需同步升级扫描器。上传使用 OpenSSH 的 `posix-rename` 扩展，服务器不支持时上传会失败。
@@ -37,7 +37,7 @@ flowchart TD
 
 ## 4.3 执行阶段
 
-确认后，`SyncWorker.execute_plan()` 顺序执行各类计划项。
+确认后，`SyncWorker.execute_plan()` 先执行传输和冲突处理，再隔离旧路径。
 
 ```mermaid
 flowchart TD

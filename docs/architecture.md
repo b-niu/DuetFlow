@@ -227,7 +227,7 @@ cd {mac_app_dir} && uv run python -m duetflow.cli_scan
 | 函数 | 说明 |
 |---|---|
 | `quarantine_local(file_path, win_root, quarantine_days=30)` | `shutil.move` 到 `.sync_trash/YYYYMMDD/`，冲突文件加时间戳 |
-| `circuit_breaker_check(action_plan, total_files, max_ratio=0.20, max_count=None)` | 熔断判定：按 Win、Mac 各自文件数检查，任一端全部隔离或超过 20% 且超过 5 个时中止 |
+| `circuit_breaker_check(action_plan, total_files, max_ratio=0.20, max_count=None)` | 熔断判定：按 Win、Mac 各自文件数检查，整端清空时中止，超过 20% 且超过 5 个时输入总数确认 |
 | `purge_expired(win_root, quarantine_days=30)` | 清理超期隔离目录 |
 
 隔离目录布局：
