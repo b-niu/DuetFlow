@@ -5,6 +5,8 @@ import concurrent.futures
 import gzip
 import json
 import socket
+from contextlib import suppress
+from uuid import uuid4
 import stat as _stat
 from pathlib import Path, PurePosixPath
 
@@ -152,24 +154,40 @@ def remote_scan(ssh, mac_root, exclude_patterns, text_extensions, prev_manifest=
     if exit_status != 0:
         raise RuntimeError(f"远端扫描执行失败 (exit code {exit_status}):\n{err or out}")
     if not out:
-        return {}
-    return json.loads(out)
+        raise RuntimeError("远端未返回扫描清单")
+    result = json.loads(out)
+    if not isinstance(result, dict):
+        raise ValueError("远端扫描清单格式错误")
+    return result
 
 
 def upload(sftp, local_path, remote_path, verify=True):
     """上传本地文件到 Mac（默认校验落地大小，防止半截文件被当成同步成功）"""
     _sftp_makedirs(sftp, str(PurePosixPath(remote_path).parent))
-    sftp.put(str(local_path), remote_path, confirm=False)
-    if verify:
-        _verify_size(sftp.stat(remote_path).st_size, Path(local_path).stat().st_size, remote_path)
+    temp = str(PurePosixPath(remote_path).with_name(f".duetflow-{uuid4().hex}"))
+    try:
+        sftp.put(str(local_path), temp, confirm=False)
+        if verify:
+            _verify_size(sftp.stat(temp).st_size, Path(local_path).stat().st_size, remote_path)
+        sftp.posix_rename(temp, remote_path)
+    except BaseException:
+        with suppress(OSError):
+            sftp.remove(temp)
+        raise
 
 
 def download(sftp, remote_path, local_path, verify=True):
-    """从 Mac 下载文件到本地（默认校验落地大小）"""
-    Path(local_path).parent.mkdir(parents=True, exist_ok=True)
-    sftp.get(remote_path, str(local_path))
-    if verify:
-        _verify_size(Path(local_path).stat().st_size, sftp.stat(remote_path).st_size, str(local_path))
+    """先下载至同目录临时文件，校验成功后原子替换。"""
+    target = Path(local_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_name(f".duetflow-{uuid4().hex}")
+    try:
+        sftp.get(remote_path, str(temp))
+        if verify:
+            _verify_size(temp.stat().st_size, sftp.stat(remote_path).st_size, str(target))
+        temp.replace(target)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def _verify_size(actual, expected, target):
@@ -182,8 +200,14 @@ def remote_quarantine(ssh, remote_path, remote_trash_root):
     from datetime import datetime
 
     date_dir = datetime.now().strftime("%Y%m%d")
-    dest = f"{remote_trash_root}/{date_dir}/{PurePosixPath(remote_path).name}"
-    cmd = f"mkdir -p {_quote(f'{remote_trash_root}/{date_dir}')} && mv {_quote(remote_path)} {_quote(dest)}"
+
+    parent = f"{remote_trash_root}/{date_dir}"
+    batch = f"{parent}/{uuid4().hex}"
+    cmd = (
+        f"test -f {_quote(remote_path)} && test ! -L {_quote(remote_path)} && "
+        f"mkdir -p {_quote(parent)} && mkdir {_quote(batch)} && "
+        f"mv {_quote(remote_path)} {_quote(batch + '/')}"
+    )
     _, stdout, stderr = ssh.exec_command(cmd)
     exit_status = stdout.channel.recv_exit_status()
     if exit_status != 0:
