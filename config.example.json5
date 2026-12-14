@@ -5,20 +5,12 @@
     "mac_root": "/Users/username/WorkSpace"
   },
   "mac_app_dir": "/Users/username/MyGithub/DuetFlow",
+  // exclude 与硬编码隐藏规则 (_is_hidden_entry) 共同生效：
+  //   - ".", "_", "~$" 开头的条目 scanner 已硬编码忽略，这里无需重复
+  //   - 以下列出的是显式命名的目录/文件（跨平台约定但不以点/下划线开头）
   "exclude": [
-    "**/.git",
-    "**/.git/**",
-    "**/.cursor",
-    "**/.claude",
     "**/node_modules",
-    "**/__pycache__",
-    "**/.venv",
-    "**/.env",
-    "**/.DS_Store",
-    "**/._*",
     "**/Thumbs.db",
-    "~$*",
-    "**/~$*"
   ],
   "text_extensions": [
     ".py",

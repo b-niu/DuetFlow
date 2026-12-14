@@ -30,12 +30,16 @@ HASH_PREFIX = 1 << 20  # 1 MiB
 
 
 def _is_hidden_entry(name):
-    """以 "." 开头的目录/文件视为隐藏项，默认忽略（如 .git/.workbuddy/.DS_Store）。
-    另外过滤 "~$" 开头的 Office 临时锁文件（如 ~$报告.docx），
-    这类文件在 Windows 上以隐藏+系统属性存在，在 Mac 上通常不存在，
-    若不过滤会导致每次同步都错误触发 WIN_TO_MAC。
+    """默认忽略的三类条目（跨平台约定，硬编码）：
+
+    - "." 开头：Unix 隐藏文件 / macOS 元数据（.git / .DS_Store / .env ...）
+    - "_" 开头：私有/内部/缓存前缀（__pycache__ / _private / _tmp ...）
+    - "~$" 开头：Office 独占锁文件（Windows 上以隐藏+系统属性存在，Mac 上通常不存在，
+      若不过滤会导致每次同步都错误触发 WIN_TO_MAC）
     """
     if name.startswith(".") and name not in (".", ".."):
+        return True
+    if name.startswith("_"):
         return True
     if name.startswith("~$"):
         return True
