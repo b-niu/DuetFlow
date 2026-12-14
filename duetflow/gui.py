@@ -559,20 +559,19 @@ class SyncThread(QThread):
             cb = cfg.get("safety", {}).get("circuit_breaker", {})
             triggered, q_count, ratio = trash.circuit_breaker_check(
                 plan,
-                len(local_mf) + len(remote_mf),
+                (len(win_mf), len(mac_mf)),
                 cb.get("max_ratio", 0.20),
-                cb.get("max_count", 50),
             )
             self._win_manifest = win_mf
             self._mac_manifest = mac_mf
 
             if triggered:
                 self.log.emit(
-                    f"[熔断] 待隔离 {q_count} 个文件 ({ratio:.1%})，超出安全阈值！已中止同步。"
+                    f"[熔断] 待隔离 {q_count} 个文件 (最高单端比例 {ratio:.1%})，超出安全阈值！已中止同步。"
                 )
                 self.done.emit(
                     False,
-                    f"触发防误删熔断：待隔离 {q_count} 个文件（{ratio:.1%}），超出安全阈值。\n请检查文件变动后重试。",
+                    f"触发防误删熔断：待隔离 {q_count} 个文件（最高单端比例 {ratio:.1%}），超出安全阈值。\n请检查文件变动后重试。",
                 )
                 return
 

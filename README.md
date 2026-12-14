@@ -59,7 +59,7 @@ Do I need to install or run DuetFlow on macOS?
 ### ⚡ Key Features
 - **Three-Way Merge**: Differentiates between file modification and file deletion to prevent accidental data loss.
 - **Quarantine System**: Deleted files are safely moved to `.sync_trash/YYYYMMDD/` (retained for 30 days) instead of permanent deletion.
-- **Circuit Breaker**: Emergency shutdown triggers if deleted files exceed 20% or >50 files.
+- **Circuit Breaker**: Stops if either side would be emptied or more than 5 files and over 20% of that side would be quarantined.
 - **Line Ending Normalization**: Automatically normalizes CRLF/LF endings for text files to prevent false hash mismatches.
 - **Exclusive Lock Skip**: Automatically skips locked files (e.g. Word/Excel) without throwing errors.
 
@@ -108,7 +108,7 @@ Mac 端是否需要运行或安装本软件？
 ### ⚡ 核心功能
 - **三路合并引擎**：精确区分“文件修改”与“文件删除”，彻底避免静默覆盖。
 - **隔离区防护 (Quarantine)**：判删文件不执行硬删除，安全移入 `.sync_trash/YYYYMMDD/`（默认保留 30 天）。
-- **熔断保护 (Circuit Breaker)**：待删除文件异常超标（>20% 或 >50 个）时立即熔断并中断任务。
+- **熔断保护 (Circuit Breaker)**：任一端将全部隔离，或该端待隔离超过 5 个且占比超过 20% 时中止。旧配置 max_count 不再生效。
 - **Win 重整救援模式 (Rescue Mode)**：在 Windows 端进行大规模目录重组改名后，一键排查并救回 Mac 端独有新文件，随后安全重置基线，避免旧路径触发误删熔断。
 - **换行符归一化**：自动处理文本文件的 CRLF/LF 差异，避免误判文件修改。
 - **独占锁保护**：自动跳过 Office 等软件独占锁定的文件，不报错崩溃。
@@ -159,7 +159,7 @@ macOS 側に DuetFlow をインストールまたは実行する必要があり�
 ### ⚡ 主な機能
 - **3 ウェイマージ**: 「修正」と「削除」を明確に区別し、誤消去を防止。
 - **隔離フォルダ (Quarantine)**: 削除されたファイルは物理削除されず、`.sync_trash/YYYYMMDD/` に安全に移動（30 日間保存）。
-- **サーキットブレーカー**: 削除ファイルが全体の 20% または 50 個を超えた場合、緊急停止。
+- **サーキットブレーカー**: 片側で全件、または 5 件超かつ 20% 超が隔離対象になると停止。
 - **改行コード正規化**: テキストファイルの CRLF/LF 差異を無視してハッシュ判定。
 - **排他ロックの回避**: Office ファイルなどのロック中ファイルを自動スキップ。
 

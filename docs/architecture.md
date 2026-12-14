@@ -227,7 +227,7 @@ cd {mac_app_dir} && uv run python -m duetflow.cli_scan
 | 函数 | 说明 |
 |---|---|
 | `quarantine_local(file_path, win_root, quarantine_days=30)` | `shutil.move` 到 `.sync_trash/YYYYMMDD/`，冲突文件加时间戳 |
-| `circuit_breaker_check(action_plan, total_files, max_ratio=0.20, max_count=50)` | 熔断判定：隔离数超 20% 且 >5 个，或绝对数 >50 |
+| `circuit_breaker_check(action_plan, total_files, max_ratio=0.20, max_count=None)` | 熔断判定：按 Win、Mac 各自文件数检查，任一端全部隔离或超过 20% 且超过 5 个时中止 |
 | `purge_expired(win_root, quarantine_days=30)` | 清理超期隔离目录 |
 
 隔离目录布局：
@@ -458,7 +458,7 @@ MainWindow
     "mac_app_dir": "/Users/xxx/MyGithub/DuetFlow",
     "exclude":    ["**/.git", "**/node_modules", ...],
     "text_extensions": [".py", ".md", ".json", ...],
-    "safety":     { "quarantine_days": 30, "circuit_breaker": { "max_ratio": 0.2, "max_count": 50 } },
+    "safety":     { "quarantine_days": 30, "circuit_breaker": { "max_ratio": 0.2 } },
     "baseline":   { "authority": "desktop", "file_name": "baseline.json.gz" }
 }
 ```

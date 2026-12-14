@@ -55,7 +55,7 @@ def project_for_side(baseline, side):
             "size": size,
             "mtime": mtime,
             "hash": entry["hash"],
-            "is_text": entry.get("is_text", False),
+            **({"is_text": entry["is_text"]} if "is_text" in entry else {}),
         }
     return proj
 
@@ -369,7 +369,6 @@ def main():
     safety = cfg.get("safety", {})
     cb = safety.get("circuit_breaker", {})
     cb_ratio = cb.get("max_ratio", 0.20)
-    cb_count = cb.get("max_count", 50)
 
     # 1. 提前加载 baseline —— 用作 mtime/size 缓存，避免重复 hash 计算
     baseline_for_cache = load_baseline()  # {path: {size,mtime,hash,...}}
@@ -417,10 +416,10 @@ def main():
     plan = merge.three_way_merge(win_manifest, mac_manifest, baseline)
 
     # 5. 熔断检查
-    triggered, q_count, ratio = trash.circuit_breaker_check(plan, len(win_manifest) + len(mac_manifest), cb_ratio, cb_count)
+    triggered, q_count, ratio = trash.circuit_breaker_check(plan, (len(win_manifest), len(mac_manifest)), cb_ratio)
     if triggered:
         console.print(Panel(
-            f"[bold red]⚠ 熔断触发！待隔离 {q_count} 个文件（{ratio:.1%}），超出安全阈值。\n本次同步已中止，请检查后手动确认。[/]",
+            f"[bold red]⚠ 熔断触发！待隔离 {q_count} 个文件（最高单端比例 {ratio:.1%}），超出安全阈值。\n本次同步已中止，请检查后手动确认。[/]",
             border_style="red",
         ))
         ssh.close()

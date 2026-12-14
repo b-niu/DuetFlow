@@ -2,6 +2,7 @@
 
 import os
 import shutil
+from tempfile import mkdtemp
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -14,24 +15,36 @@ def quarantine_local(file_path, win_root, quarantine_days=30):
     date_dir.mkdir(parents=True, exist_ok=True)
     src = root / file_path
     dest = date_dir / Path(file_path).name
-    # 目标路径冲突时追加时间戳
-    if dest.exists():
-        dest = date_dir / f"{Path(file_path).stem}_{datetime.now().strftime('%H%M%S')}{Path(file_path).suffix}"
-    if src.exists():
-        shutil.move(str(src), str(dest))
+    if not src.is_file() or src.is_symlink():
+        raise OSError(f"隔离源已变化或不是普通文件: {src}")
+    # 保留第一个原名，碰撞时使用独立目录，避免长文件名超限。
+    if dest.exists() or dest.is_symlink():
+        dest = Path(mkdtemp(dir=date_dir)) / src.name
+    shutil.move(str(src), str(dest))
 
 
-def circuit_breaker_check(action_plan, total_files, max_ratio=0.20, max_count=50):
-    """检查熔断条件，触发则返回 True（调用方应中止执行）"""
-    quarantine_count = sum(
-        1 for a in action_plan if a["action"] in ("QUARANTINE_WIN", "QUARANTINE_MAC")
-    )
-    if total_files == 0:
-        return False, 0, 0.0
-    ratio = quarantine_count / total_files
-    if (ratio > max_ratio and quarantine_count > 5) or quarantine_count > max_count:
-        return True, quarantine_count, ratio
-    return False, quarantine_count, ratio
+def circuit_breaker_check(action_plan, total_files, max_ratio=0.20, max_count=None):
+    """返回是否中止、总隔离数、最高单端隔离比例。兼容旧调用的总数和 max_count 参数。"""
+    counts = {"QUARANTINE_WIN": 0, "QUARANTINE_MAC": 0}
+    for item in action_plan:
+        action = item["action"]
+        if action in counts:
+            counts[action] += 1
+    total = sum(counts.values())
+    if isinstance(total_files, int):
+        sides = [(total, total_files)]
+    else:
+        sides = zip(counts.values(), total_files, strict=True)
+    peak = 0.0
+    triggered = False
+    for count, size in sides:
+        if not count:
+            continue
+        ratio = count / size if size else 1.0
+        peak = max(peak, ratio)
+        if count >= size or (count > 5 and ratio > max_ratio):
+            triggered = True
+    return triggered, total, peak
 
 
 def purge_expired(win_root, quarantine_days=30):
