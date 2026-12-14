@@ -70,31 +70,14 @@ def _file_hash(filepath, is_text, size=None):
     return h.hexdigest()
 
 
-def _hash_one_file(full, rel, fname, is_text, stat, prev_manifest):
-    """处理单个文件：优先复用缓存，否则计算 hash。返回 (rel, entry_dict)。"""
+def _hash_one_file(full, rel, fname, is_text, stat):
+    """处理单个文件：计算未命中缓存的 hash。返回 (rel, entry_dict)。"""
     # Windows 文件名非法字符检查（针对 Mac 端传来的路径）
     if any(c in fname for c in WIN_ILLEGAL):
         return rel, {"status": "SKIPPED_ILLEGAL_CHAR"}
 
     size = stat.st_size
     mtime = stat.st_mtime
-
-    # ── mtime + size 缓存跳过 ──────────────────────────────────────────────
-    if prev_manifest:
-        prev = prev_manifest.get(rel)
-        if (
-            prev
-            and not prev.get("status")       # 上次不是 SKIPPED 状态
-            and prev.get("size") == size
-            and prev.get("mtime") == mtime
-            and "hash" in prev
-        ):
-            return rel, {
-                "size": size,
-                "mtime": mtime,
-                "hash": prev["hash"],
-                "is_text": prev.get("is_text", is_text),
-            }
 
     # ── 实际计算 hash ──────────────────────────────────────────────────────
     try:
@@ -141,7 +124,11 @@ def scan(
     # ── 阶段 1：目录遍历，收集待处理文件列表 ────────────────────────────────
     tasks = []  # list of (full, rel, fname, is_text, stat)
 
-    for dirpath, dirnames, filenames in os.walk(root):
+    def fail_scan(error):
+        # 跳过不可读目录会使整棵子树被误判为已删除。
+        raise error
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=fail_scan):
         if cancel_check and cancel_check():
             break
 
@@ -185,6 +172,15 @@ def scan(
                 continue
 
             is_text = Path(fname).suffix.lower() in text_ext_set
+            prev = prev_manifest.get(rel) if prev_manifest else None
+            if (prev and not prev.get("status") and prev.get("hash")
+                    and prev.get("size") == stat.st_size
+                    and prev.get("mtime") == stat.st_mtime
+                    and prev.get("is_text", is_text) == is_text
+                    and not WIN_ILLEGAL.intersection(fname)):
+                manifest[rel] = dict(size=stat.st_size, mtime=stat.st_mtime,
+                                     hash=prev["hash"], is_text=is_text)
+                continue
             tasks.append((full, rel, fname, is_text, stat))
 
     if cancel_check and cancel_check():
@@ -192,20 +188,17 @@ def scan(
 
     # ── 阶段 2：并发计算 hash ────────────────────────────────────────────────
     with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as executor:
-        future_to_rel = {
-            executor.submit(_hash_one_file, full, rel, fname, is_text, stat, prev_manifest): rel
-            for full, rel, fname, is_text, stat in tasks
-        }
-        for future in as_completed(future_to_rel):
+        # 限制同时存活的 Future 数量，避免大目录挤占内存。
+        for start in range(0, len(tasks), 512):
             if cancel_check and cancel_check():
-                # 请求取消：不再提交新任务，已在途的尽量等完
-                executor.shutdown(wait=False, cancel_futures=True)
                 break
-            try:
+            futures = [executor.submit(_hash_one_file, *task)
+                       for task in tasks[start:start + 512]]
+            for future in as_completed(futures):
+                if cancel_check and cancel_check():
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    return manifest
                 rel, entry = future.result()
                 manifest[rel] = entry
-            except Exception:
-                rel = future_to_rel[future]
-                manifest[rel] = {"status": "SKIPPED_LOCKED"}
 
     return manifest
