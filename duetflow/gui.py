@@ -34,6 +34,8 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -41,6 +43,15 @@ from PySide6.QtWidgets import (
 from duetflow import config, merge, scanner, sftp, trash
 
 ROOT = Path(__file__).resolve().parent.parent
+
+# ── 启动级底层崩溃追踪：捕获 C/C++ 内存段错误与硬 abort 并写入 crash.log ────
+import faulthandler
+try:
+    _crash_file_handle = open(ROOT / "crash.log", "a", encoding="utf-8")
+    faulthandler.enable(file=_crash_file_handle, all_threads=True)
+except Exception:
+    pass
+
 
 # ─── 现代优雅调色板 ───────────────────────────────────────────────────────────
 
@@ -324,16 +335,16 @@ def get_local_ip():
 
 # ─── 后台工作线程 ─────────────────────────────────────────────────────────────
 
-class ConnectionTester(QObject):
-    """测试 SSH 通断检测线程。"""
+class ConnectionTestThread(QThread):
+    """测试 SSH 通断检测线程。通过 QThread.run() 独立执行，结束后自然退出，无事件循环残留，杜绝 C++ 闪退。"""
 
     result = Signal(bool, str, float)  # ok, msg, rtt_ms
 
-    def __init__(self, resolved_cfg):
-        super().__init__()
+    def __init__(self, resolved_cfg, parent=None):
+        super().__init__(parent)
         self.r = resolved_cfg
 
-    def test_connection(self):
+    def run(self):
         start = time.time()
         ssh = None
         sftp_client = None
@@ -363,8 +374,10 @@ class ConnectionTester(QObject):
                     pass
 
 
-class SyncWorker(QObject):
-    """在 QThread 中执行扫描 / 合并 / 传输，通过信号回调主线程。"""
+class SyncThread(QThread):
+    """在后台独立 QThread 中执行扫描 / 合并 / 传输，通过信号回调主线程。
+    通过 QThread.run() 独立执行，结束后操作系统级线程自然退出，无事件循环残留，杜绝 C++ 闪退与对象过早回收。
+    """
 
     log = Signal(str)                   # 普通日志行
     progress = Signal(int, int, str)    # 进度 (current, total, status_msg)
@@ -373,13 +386,13 @@ class SyncWorker(QObject):
     done = Signal(bool, str)            # 完成 (success, message)
 
     def __init__(self, cfg, do_execute=False, approved_plan=None,
-                 win_manifest=None, mac_manifest=None, ssh=None, sftp_client=None):
-        super().__init__()
+                 win_manifest=None, mac_manifest=None, parent=None):
+        super().__init__(parent)
         self.cfg = cfg
         self.do_execute = do_execute
         self.approved_plan = approved_plan
-        self._ssh = ssh
-        self._sftp = sftp_client
+        self._ssh = None
+        self._sftp = None
         self._win_manifest = win_manifest
         self._mac_manifest = mac_manifest
         self._cancelled = False
@@ -387,9 +400,36 @@ class SyncWorker(QObject):
     def stop(self):
         """发送终止请求"""
         self._cancelled = True
+        self._close_connections()
 
     def _is_cancelled(self):
         return self._cancelled
+
+    def run(self):
+        try:
+            if self.do_execute:
+                self.execute_plan()
+            else:
+                self.scan_and_plan()
+        except Exception:
+            self.done.emit(False, traceback.format_exc())
+        finally:
+            self._close_connections()
+
+    def _close_connections(self):
+        if self._sftp:
+            try:
+                self._sftp.close()
+            except Exception:
+                pass
+            self._sftp = None
+        if self._ssh:
+            try:
+                self._ssh.close()
+            except Exception:
+                pass
+            self._ssh = None
+
 
     def scan_and_plan(self):
         try:
@@ -401,13 +441,19 @@ class SyncWorker(QObject):
             text_ext = cfg.get("text_extensions", [])
 
             # 提前加载 baseline，用作本地扫描的 mtime/size 缓存（典型提速 80%+）
-            from duetflow.cli import load_baseline
+            from duetflow.cli import load_baseline, project_for_side
             self.progress.emit(0, 0, "正在加载历史快照...")
             baseline_for_cache = load_baseline()
             if baseline_for_cache:
                 self.log.emit(f"已加载 baseline 快照（{len(baseline_for_cache)} 条记录），将用于 mtime 缓存加速")
             else:
                 self.log.emit("未找到历史 baseline 快照，进入冷启动并集模式")
+
+            # 缓存必须按端侧投影：基线里同一路径可能记着两端的 hash 与时间，
+            # 混用会把对端 mtime 拿来比对本端文件，导致 hash 被错误复用。
+            local_side, remote_side = ("win", "mac") if r.get("is_win", True) else ("mac", "win")
+            local_cache = project_for_side(baseline_for_cache, local_side)
+            remote_cache = project_for_side(baseline_for_cache, remote_side)
 
             self.log.emit(f"开始扫描本地: {local_root}")
             self.progress.emit(0, 0, "正在扫描本地目录...")
@@ -420,17 +466,17 @@ class SyncWorker(QObject):
                 local_root, exclude, text_ext,
                 progress_callback=scan_progress,
                 cancel_check=self._is_cancelled,
-                prev_manifest=baseline_for_cache,   # ← mtime 缓存加速
+                prev_manifest=local_cache,   # ← mtime 缓存加速（仅本侧凭据）
             )
 
             if self._is_cancelled():
                 self.done.emit(False, "任务已被用户取消。")
                 return
 
-            # 统计缓存命中率（有 hash 且 size/mtime 与 baseline 一致的文件）
+            # 统计缓存命中率（size/mtime 与本侧基线记录一致的文件）
             cached = sum(
                 1 for rel, e in local_mf.items()
-                if not e.get("status") and baseline_for_cache.get(rel, {}).get("mtime") == e.get("mtime")
+                if not e.get("status") and local_cache.get(rel, {}).get("mtime") == e.get("mtime")
             )
             self.log.emit(
                 f"✓ 本地扫描完毕，共 {len(local_mf)} 个文件"
@@ -464,7 +510,7 @@ class SyncWorker(QObject):
             mac_app_dir = r.get("mac_app_dir", "")
             remote_mf = sftp.remote_scan(
                 self._ssh, remote_root, exclude, text_ext,
-                prev_manifest=baseline_for_cache,
+                prev_manifest=remote_cache,
                 mac_app_dir=mac_app_dir,
             )
 
@@ -474,7 +520,7 @@ class SyncWorker(QObject):
 
             mac_cached = sum(
                 1 for rel, e in remote_mf.items()
-                if not e.get("status") and baseline_for_cache.get(rel, {}).get("mtime") == e.get("mtime")
+                if not e.get("status") and remote_cache.get(rel, {}).get("mtime") == e.get("mtime")
             )
             self.log.emit(
                 f"✓ 远端扫描完毕，共 {len(remote_mf)} 个文件"
@@ -517,18 +563,24 @@ class SyncWorker(QObject):
                 cb.get("max_ratio", 0.20),
                 cb.get("max_count", 50),
             )
-            if triggered:
-                self.done.emit(False, f"熔断！待隔离 {q_count} 个文件 ({ratio:.1%})，超出安全阈值。")
-                return
-
             self._win_manifest = win_mf
             self._mac_manifest = mac_mf
+
+            if triggered:
+                self.log.emit(
+                    f"[熔断] 待隔离 {q_count} 个文件 ({ratio:.1%})，超出安全阈值！已中止同步。"
+                )
+                self.done.emit(
+                    False,
+                    f"触发防误删熔断：待隔离 {q_count} 个文件（{ratio:.1%}），超出安全阈值。\n请检查文件变动后重试。",
+                )
+                return
+
             self.plan_ready.emit(plan)
 
         except Exception:
             self.done.emit(False, traceback.format_exc())
         finally:
-            # 扫描完成后立即释放 SFTP 和 SSH 连接，避免连接泄漏；执行阶段会重新建立连接。
             if self._sftp:
                 try:
                     self._sftp.close()
@@ -554,12 +606,23 @@ class SyncWorker(QObject):
 
             import shutil as _shutil
 
-            # 执行阶段自行建立 SSH 连接（不复用扫描线程的连接，避免跨线程使用
-            # paramiko 导致崩溃）。扫描阶段只在需要时才建立连接。
+            # 执行阶段自行建立 SSH 连接
             if not self._ssh or not self._sftp:
                 self.log.emit(f"正在连接 SSH 主机 {r['host']}:{r['port']} ...")
                 self._ssh, self._sftp = sftp.connect(r)
                 self.log.emit("✓ SSH 连接成功")
+
+            # 转换方向
+            if is_win:
+                to_remote_action = "WIN_TO_MAC"
+                to_local_action = "MAC_TO_WIN"
+                quarantine_local_action = "QUARANTINE_WIN"
+                quarantine_remote_action = "QUARANTINE_MAC"
+            else:
+                to_remote_action = "MAC_TO_WIN"
+                to_local_action = "WIN_TO_MAC"
+                quarantine_local_action = "QUARANTINE_MAC"
+                quarantine_remote_action = "QUARANTINE_WIN"
 
             for idx, item in enumerate(plan):
                 if self._is_cancelled():
@@ -574,18 +637,6 @@ class SyncWorker(QObject):
                 msg = f"({step_num}/{total}) {action} -> {path}"
                 self.log.emit(f"[{step_num}/{total}] {action}: {path}")
                 self.progress.emit(step_num, total, msg)
-
-                # 转换方向
-                if is_win:
-                    to_remote_action = "WIN_TO_MAC"
-                    to_local_action = "MAC_TO_WIN"
-                    quarantine_local_action = "QUARANTINE_WIN"
-                    quarantine_remote_action = "QUARANTINE_MAC"
-                else:
-                    to_remote_action = "MAC_TO_WIN"
-                    to_local_action = "WIN_TO_MAC"
-                    quarantine_local_action = "QUARANTINE_MAC"
-                    quarantine_remote_action = "QUARANTINE_WIN"
 
                 local_full = Path(local_root) / path
                 remote_full = str(PurePosixPath(remote_root) / path)
@@ -648,13 +699,17 @@ class SyncWorker(QObject):
                 self._ssh = None
 
 
+SyncWorker = SyncThread
+
+
 # ─── 救援模式后台工作线程 ───────────────────────────────────────────────────
 
-class RescueWorker(QObject):
-    """在 QThread 中执行 Windows 重整救援模式：
+class RescueThread(QThread):
+    """在后台独立 QThread 中执行 Windows 重整救援模式：
     1. 扫描两端并调用 find_mac_only_new_files 找出 Mac 独有新增文件
     2. 将用户勾选的文件从 Mac 下载到 Windows 本地
     3. 备份原 baseline 并以 Windows 本地最新文件刷新 baseline
+    通过 QThread.run() 独立执行，结束后操作系统级线程自然退出，无事件循环残留，杜绝 C++ 闪退与对象过早回收。
     """
 
     log = Signal(str)
@@ -663,9 +718,10 @@ class RescueWorker(QObject):
     item_status = Signal(str, str)      # 单个文件执行状态 (path, 'RUNNING'|'SUCCESS'|'FAILED')
     done = Signal(bool, str)            # (success, message)
 
-    def __init__(self, cfg, selected_files=None, win_manifest=None, mac_manifest=None):
-        super().__init__()
+    def __init__(self, cfg, mode="scan", selected_files=None, win_manifest=None, mac_manifest=None, parent=None):
+        super().__init__(parent)
         self.cfg = cfg
+        self.mode = mode
         self.selected_files = selected_files or []
         self._win_manifest = win_manifest
         self._mac_manifest = mac_manifest
@@ -675,9 +731,36 @@ class RescueWorker(QObject):
 
     def stop(self):
         self._cancelled = True
+        self._close_connections()
 
     def _is_cancelled(self):
         return self._cancelled
+
+    def run(self):
+        try:
+            if self.mode == "pull":
+                self.pull_and_rebase()
+            else:
+                self.scan_and_find()
+        except Exception:
+            self.done.emit(False, traceback.format_exc())
+        finally:
+            self._close_connections()
+
+    def _close_connections(self):
+        if self._sftp:
+            try:
+                self._sftp.close()
+            except Exception:
+                pass
+            self._sftp = None
+        if self._ssh:
+            try:
+                self._ssh.close()
+            except Exception:
+                pass
+            self._ssh = None
+
 
     def scan_and_find(self):
         """阶段 1：扫描本地与 Mac 端，找出 Mac 端独有新文件"""
@@ -689,10 +772,14 @@ class RescueWorker(QObject):
             exclude = cfg.get("exclude", [])
             text_ext = cfg.get("text_extensions", [])
 
-            from duetflow.cli import load_baseline
+            from duetflow.cli import load_baseline, project_for_side
             self.progress.emit(0, 0, "正在加载历史 baseline 快照...")
             baseline = load_baseline() or {}
             self.log.emit(f"已加载历史 baseline 快照（{len(baseline)} 条记录）")
+
+            local_side, remote_side = ("win", "mac") if r.get("is_win", True) else ("mac", "win")
+            local_cache = project_for_side(baseline, local_side)
+            remote_cache = project_for_side(baseline, remote_side)
 
             # 1. 扫描本地
             self.log.emit(f"开始扫描 Windows 本地: {local_root}")
@@ -706,7 +793,7 @@ class RescueWorker(QObject):
                 local_root, exclude, text_ext,
                 progress_callback=scan_progress,
                 cancel_check=self._is_cancelled,
-                prev_manifest=baseline,
+                prev_manifest=local_cache,
             )
             if self._is_cancelled():
                 self.done.emit(False, "任务已被用户取消。")
@@ -736,7 +823,7 @@ class RescueWorker(QObject):
             mac_app_dir = r.get("mac_app_dir", "")
             remote_mf = sftp.remote_scan(
                 self._ssh, remote_root, exclude, text_ext,
-                prev_manifest=baseline,
+                prev_manifest=remote_cache,
                 mac_app_dir=mac_app_dir,
             )
             if self._is_cancelled():
@@ -864,6 +951,9 @@ class RescueWorker(QObject):
                 self._ssh = None
 
 
+RescueWorker = RescueThread
+
+
 # ─── 删除与误删人工审核对话框 ───────────────────────────────────────────────
 
 
@@ -927,8 +1017,8 @@ class DeletionReviewDialog(QDialog):
         # 删除审核事关文件安全，路径必须完整可读：允许单元格换行并随内容撑高，
         # 悬停时显示完整路径。
         self._table.setWordWrap(True)
-        self._table.verticalHeader().setDefaultSectionSize(28)
-        self._table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self._table.verticalHeader().setDefaultSectionSize(32)
+        self._table.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
 
         for row, item in enumerate(self._quarantine_items):
             path = item["path"]
@@ -1024,6 +1114,7 @@ class MainWindow(QWidget):
         self._thread = None
         self._worker_obj = None
         self._path_to_row = {}          # {rel_path: row_index} 高速索引映射表
+        self._last_scroll_time = 0.0
 
         # 救援模式相关状态
         self._rescue_found_files = []   # list of dict 从 Mac 检索到的独有新文件
@@ -1120,8 +1211,9 @@ class MainWindow(QWidget):
         self._table.setAlternatingRowColors(True)
         self._table.setEditTriggers(QTableWidget.NoEditTriggers)
         self._table.setSelectionBehavior(QTableWidget.SelectRows)
-        self._table.setWordWrap(True)
-        self._table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self._table.setWordWrap(False)
+        self._table.verticalHeader().setDefaultSectionSize(28)
+        self._table.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
         tv.addWidget(self._table)
 
         splitter.addWidget(top_widget)
@@ -1149,6 +1241,7 @@ class MainWindow(QWidget):
 
         self._log = QTextEdit()
         self._log.setReadOnly(True)
+        self._log.document().setMaximumBlockCount(3000)
         bv.addWidget(self._log)
 
         splitter.addWidget(bottom_widget)
@@ -1819,9 +1912,11 @@ class MainWindow(QWidget):
             QMessageBox.warning(self, "提示", "请先输入用户名")
             return
 
-        if getattr(self, "_conn_thread", None) is not None:
+        # 检查是否已有测试线程在运行
+        old_thread = getattr(self, "_conn_thread", None)
+        if old_thread is not None:
             try:
-                if self._conn_thread.isRunning():
+                if old_thread.isRunning():
                     return
             except RuntimeError:
                 self._conn_thread = None
@@ -1831,32 +1926,21 @@ class MainWindow(QWidget):
         self._test_conn_btn.setEnabled(False)
         self._conn_err_detail_lbl.setVisible(False)
 
-        tester = ConnectionTester(r)
-        self._conn_tester = tester
-        thread = QThread()
+        thread = ConnectionTestThread(r, parent=self)
         self._conn_thread = thread
-        tester.moveToThread(thread)
-        thread.started.connect(tester.test_connection)
-        tester.result.connect(self._on_conn_test_result)
+        thread.result.connect(self._on_conn_test_result)
         
         def _cleanup_conn():
-            self._conn_thread = None
-            self._conn_tester = None
+            # 只有底层的操作系统线程真正执行完毕并退出后，才允许重新点击按钮，并清理引用
+            self._test_conn_btn.setEnabled(True)
+            if getattr(self, "_conn_thread", None) is thread:
+                self._conn_thread = None
 
-        thread.finished.connect(tester.deleteLater)
-        thread.finished.connect(thread.deleteLater)
         thread.finished.connect(_cleanup_conn)
+        thread.finished.connect(thread.deleteLater)
         thread.start()
 
     def _on_conn_test_result(self, ok, msg, rtt):
-        if getattr(self, "_conn_thread", None) is not None:
-            try:
-                self._conn_thread.quit()
-            except RuntimeError:
-                self._conn_thread = None
-        self._conn_tester = None
-
-        self._test_conn_btn.setEnabled(True)
         if ok:
             self._conn_status_lbl.setText(f"在线 ({int(rtt)}ms)")
             self._conn_status_lbl.setStyleSheet(f"color: {SUCCESS_GREEN}; font-weight: bold;")
@@ -1915,28 +1999,18 @@ class MainWindow(QWidget):
         self._set_busy(True)
         self._table.setRowCount(0)
         self._plan = None
+        self._exec_btn.setText("确认同步执行")
         self._exec_btn.setEnabled(False)
         self._append_log("─" * 45)
         self._append_log("开始扫描本地与远端文件...")
 
-        worker_obj = SyncWorker(self._cfg)
-        self._worker_obj = worker_obj
-        thread = QThread()
+        thread = SyncThread(self._cfg, parent=self)
         self._thread = thread
-        worker_obj.moveToThread(thread)
-        thread.started.connect(worker_obj.scan_and_plan)
-        worker_obj.log.connect(self._append_log)
-        worker_obj.progress.connect(self._on_progress_update)
-        worker_obj.plan_ready.connect(self._on_plan_ready)
-        worker_obj.done.connect(lambda ok, msg, t=thread, w=worker_obj: self._on_done(ok, msg, t, w))
-        
-        def _on_finished():
-            if self._thread is thread:
-                self._thread = None
-
-        thread.finished.connect(worker_obj.deleteLater)
-        thread.finished.connect(thread.deleteLater)
-        thread.finished.connect(_on_finished)
+        self._worker_obj = thread
+        thread.log.connect(self._append_log)
+        thread.progress.connect(self._on_progress_update)
+        thread.plan_ready.connect(self._on_plan_ready)
+        thread.done.connect(self._on_done)
         thread.start()
 
     def _on_plan_ready(self, plan):
@@ -1957,13 +2031,13 @@ class MainWindow(QWidget):
             if n:
                 parts.append(f"{label}: {n}")
         self._summary_label.setText("  |  ".join(parts) if parts else "双端一致，无需要执行的操作")
-
+        self._set_busy(False)
+        self._exec_btn.setText("确认同步执行")
         if active:
             self._exec_btn.setEnabled(True)
             self._set_status("预览计算完成，等待确认执行", WARNING_YELLOW)
         else:
             self._set_status("双端文件完全一致", SUCCESS_GREEN)
-        self._set_busy(False)
 
     def _fill_table(self, plan):
         self._table.setRowCount(len(plan))
@@ -1974,7 +2048,12 @@ class MainWindow(QWidget):
 
             action = item["action"]
             label, color = ACTION_META.get(action, (action, TEXT_PRIMARY))
-            remark = item.get("conflict_name", item.get("reason", ""))
+            if action == "CONFLICT":
+                # 冲突行优先展示两端改动时间，方便直接判断该保留哪一端
+                from duetflow.cli import describe_remark
+                remark = describe_remark(item)
+            else:
+                remark = item.get("conflict_name", item.get("reason", ""))
 
             action_item = QTableWidgetItem(label)
             action_item.setForeground(QColor(color))
@@ -2056,8 +2135,8 @@ class MainWindow(QWidget):
 
         if self._is_thread_running():
             try:
-                self._thread.quit()
-                self._thread.wait(1000)
+                self._stop_task()
+                self._thread.wait(1500)
             except RuntimeError:
                 self._thread = None
 
@@ -2076,27 +2155,18 @@ class MainWindow(QWidget):
             if scan_worker:
                 win_manifest = getattr(scan_worker, "_win_manifest", None)
                 mac_manifest = getattr(scan_worker, "_mac_manifest", None)
-        worker = SyncWorker(
-            self._cfg, do_execute=True, approved_plan=active,
-            win_manifest=win_manifest, mac_manifest=mac_manifest,
-        )
-        self._worker_obj = worker
-        thread = QThread()
-        self._thread = thread
-        worker.moveToThread(thread)
-        thread.started.connect(worker.execute_plan)
-        worker.log.connect(self._append_log)
-        worker.progress.connect(self._on_progress_update)
-        worker.item_status.connect(self._on_item_status_update)
-        worker.done.connect(lambda ok, msg, t=thread, w=worker: self._on_done(ok, msg, t, w))
-        
-        def _on_finished():
-            if self._thread is thread:
-                self._thread = None
 
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
-        thread.finished.connect(_on_finished)
+        thread = SyncThread(
+            self._cfg, do_execute=True, approved_plan=active_to_run,
+            win_manifest=win_manifest, mac_manifest=mac_manifest,
+            parent=self,
+        )
+        self._thread = thread
+        self._worker_obj = thread
+        thread.log.connect(self._append_log)
+        thread.progress.connect(self._on_progress_update)
+        thread.item_status.connect(self._on_item_status_update)
+        thread.done.connect(self._on_done)
         thread.start()
 
     def _stop_task(self):
@@ -2116,15 +2186,16 @@ class MainWindow(QWidget):
             item.setTextAlignment(Qt.AlignCenter)
             self._table.setItem(row, 2, item)
 
-        font = QFont()
-        font.setPixelSize(15)
-        font.setBold(True)
-        item.setFont(font)
-
         if status == "RUNNING":
             item.setText("⋯")
             item.setForeground(QColor(ACCENT_BLUE))
-            self._table.scrollToItem(item)
+            now = time.time()
+            if now - self._last_scroll_time > 0.2:
+                try:
+                    self._table.scrollToItem(item)
+                except Exception:
+                    pass
+                self._last_scroll_time = now
         elif status == "SUCCESS":
             item.setText("●")
             item.setForeground(QColor(SUCCESS_GREEN))
@@ -2140,12 +2211,7 @@ class MainWindow(QWidget):
             self._progress_bar.setRange(0, total)
             self._progress_bar.setValue(current)
 
-    def _on_done(self, ok, msg, thread, worker=None):
-        try:
-            if thread and thread.isRunning():
-                thread.quit()
-        except RuntimeError:
-            pass
+    def _on_done(self, ok, msg, thread=None, worker=None):
         self._set_busy(False)
         if ok:
             self._set_status("同步完成", SUCCESS_GREEN)
@@ -2203,25 +2269,13 @@ class MainWindow(QWidget):
         self._append_rescue_log("─" * 45)
         self._append_rescue_log("开始比对扫描：排查 Mac 端独有新文件...")
 
-        worker = RescueWorker(self._cfg)
-        self._worker_obj = worker
-        thread = QThread()
+        thread = RescueThread(self._cfg, mode="scan", parent=self)
         self._thread = thread
-        worker.moveToThread(thread)
-
-        thread.started.connect(worker.scan_and_find)
-        worker.log.connect(self._append_rescue_log)
-        worker.progress.connect(self._on_rescue_progress_update)
-        worker.found_files.connect(self._on_rescue_found_files)
-        worker.done.connect(lambda ok, msg, t=thread, w=worker: self._on_rescue_scan_done(ok, msg, t, w))
-
-        def _on_finished():
-            if self._thread is thread:
-                self._thread = None
-
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
-        thread.finished.connect(_on_finished)
+        self._worker_obj = thread
+        thread.log.connect(self._append_rescue_log)
+        thread.progress.connect(self._on_rescue_progress_update)
+        thread.found_files.connect(self._on_rescue_found_files)
+        thread.done.connect(self._on_rescue_scan_done)
         thread.start()
 
     def _on_rescue_progress_update(self, current, total, msg):
@@ -2292,12 +2346,7 @@ class MainWindow(QWidget):
             if item:
                 item.setCheckState(check_state)
 
-    def _on_rescue_scan_done(self, ok, msg, thread, worker=None):
-        try:
-            if thread and thread.isRunning():
-                thread.quit()
-        except RuntimeError:
-            pass
+    def _on_rescue_scan_done(self, ok, msg, thread=None, worker=None):
         self._set_rescue_busy(False)
         if not ok:
             if "取消" in msg:
@@ -2338,25 +2387,13 @@ class MainWindow(QWidget):
         self._append_rescue_log("─" * 45)
         self._append_rescue_log(f"开始执行救援：下载 {len(selected)} 个文件，并重置基线...")
 
-        worker = RescueWorker(self._cfg, selected_files=selected)
-        self._worker_obj = worker
-        thread = QThread()
+        thread = RescueThread(self._cfg, mode="pull", selected_files=selected, parent=self)
         self._thread = thread
-        worker.moveToThread(thread)
-
-        thread.started.connect(worker.pull_and_rebase)
-        worker.log.connect(self._append_rescue_log)
-        worker.progress.connect(self._on_rescue_progress_update)
-        worker.item_status.connect(self._on_rescue_item_status_update)
-        worker.done.connect(lambda ok, msg, t=thread, w=worker: self._on_rescue_pull_done(ok, msg, t, w))
-
-        def _on_finished():
-            if self._thread is thread:
-                self._thread = None
-
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
-        thread.finished.connect(_on_finished)
+        self._worker_obj = thread
+        thread.log.connect(self._append_rescue_log)
+        thread.progress.connect(self._on_rescue_progress_update)
+        thread.item_status.connect(self._on_rescue_item_status_update)
+        thread.done.connect(self._on_rescue_pull_done)
         thread.start()
 
     def _on_rescue_item_status_update(self, path, status):
@@ -2368,15 +2405,13 @@ class MainWindow(QWidget):
             item = QTableWidgetItem()
             self._rescue_table.setItem(row, 4, item)
 
-        font = QFont()
-        font.setPixelSize(13)
-        font.setBold(True)
-        item.setFont(font)
-
         if status == "RUNNING":
             item.setText("下载中...")
             item.setForeground(QColor(ACCENT_BLUE))
-            self._rescue_table.scrollToItem(item)
+            try:
+                self._rescue_table.scrollToItem(item)
+            except Exception:
+                pass
         elif status == "SUCCESS":
             item.setText("✓ 已拉取")
             item.setForeground(QColor(SUCCESS_GREEN))
@@ -2384,12 +2419,7 @@ class MainWindow(QWidget):
             item.setText("✕ 失败")
             item.setForeground(QColor(DANGER_RED))
 
-    def _on_rescue_pull_done(self, ok, msg, thread, worker=None):
-        try:
-            if thread and thread.isRunning():
-                thread.quit()
-        except RuntimeError:
-            pass
+    def _on_rescue_pull_done(self, ok, msg, thread=None, worker=None):
         self._set_rescue_busy(False)
 
         if ok and msg == "RESCUE_COMPLETE":
@@ -2456,11 +2486,16 @@ class MainWindow(QWidget):
         if getattr(self, "_worker_obj", None):
             self._worker_obj.stop()
         if getattr(self, "_thread", None) and self._thread.isRunning():
-            self._thread.quit()
-            self._thread.wait(1000)
+            try:
+                self._thread.stop()
+                self._thread.wait(1000)
+            except RuntimeError:
+                pass
         if getattr(self, "_conn_thread", None) and self._conn_thread.isRunning():
-            self._conn_thread.quit()
-            self._conn_thread.wait(1000)
+            try:
+                self._conn_thread.wait(1000)
+            except RuntimeError:
+                pass
         event.accept()
 
 
@@ -2468,10 +2503,15 @@ class MainWindow(QWidget):
 # ─── 入口 ─────────────────────────────────────────────────────────────────────
 
 def main():
-    # ── 全局异常钩子：把崩溃信息写到 crash.log 并弹框 ──────────────────────
     import traceback as _tb
+    import faulthandler
 
     _crash_log = ROOT / "crash.log"
+    try:
+        _crash_f = open(_crash_log, "a", encoding="utf-8")
+        faulthandler.enable(file=_crash_f, all_threads=True)
+    except Exception:
+        pass
 
     def _excepthook(exc_type, exc_value, exc_tb):
         text = "".join(_tb.format_exception(exc_type, exc_value, exc_tb))
@@ -2489,6 +2529,17 @@ def main():
         sys.__excepthook__(exc_type, exc_value, exc_tb)
 
     sys.excepthook = _excepthook
+
+    import threading
+    def _thread_excepthook(args):
+        text = "".join(_tb.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
+        try:
+            with open(_crash_log, "a", encoding="utf-8") as f:
+                from datetime import datetime as _dt
+                f.write(f"\n{'='*60}\n[后台线程异常: {args.thread.name}] {_dt.now().isoformat()}\n{text}\n")
+        except Exception:
+            pass
+    threading.excepthook = _thread_excepthook
 
     app = QApplication(sys.argv)
     app.setApplicationName("DuetFlow")
