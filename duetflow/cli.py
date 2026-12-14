@@ -36,6 +36,71 @@ def load_baseline():
     return data.get("files", {})
 
 
+def project_for_side(baseline, side):
+    """把基线投影成「单一端侧」的 prev_manifest，供该侧扫描复用 hash 缓存。
+
+    side 取 "win" / "mac"。只有基线里确实记录了该侧的 size/mtime 时才产出条目：
+    缺记录一律不给缓存（宁可重算），否则会拿对端的 mtime 去比对，
+    把对端的 hash 错记成这一侧的内容 —— 那是静默漏同步，比慢严重得多。
+    """
+    proj = {}
+    for path, entry in (baseline or {}).items():
+        if not entry or entry.get("status") or "hash" not in entry:
+            continue
+        mtime = entry.get(f"{side}_mtime")
+        size = entry.get(f"{side}_size")
+        if mtime is None or size is None:
+            continue
+        proj[path] = {
+            "size": size,
+            "mtime": mtime,
+            "hash": entry["hash"],
+            "is_text": entry.get("is_text", False),
+        }
+    return proj
+
+
+def format_ts(mtime):
+    """把 mtime 格式化成便于人工比对的两端时间（本地时区）。"""
+    if not mtime:
+        return "-"
+    try:
+        return datetime.fromtimestamp(float(mtime)).strftime("%m-%d %H:%M")
+    except (ValueError, OSError, OverflowError):
+        return "-"
+
+
+def _side_flags(win_manifest, mac_manifest, executed_plan=None):
+    """计算每条路径在同步完成后的「端侧存在情况」：{"w","m","wm"}。
+
+    sides 是后续判断「删除是否可信」的唯一依据：
+    只有当基线证明文件曾在两端同时存在，一端消失才能解释为真正的删除。
+    单向传输类动作执行后文件必然两端都有，按 wm 记账。
+    """
+    present = {}
+    for path, entry in (win_manifest or {}).items():
+        if entry and not entry.get("status"):
+            present[path] = "w"
+    for path, entry in (mac_manifest or {}).items():
+        if entry and not entry.get("status"):
+            present[path] = "wm" if path in present else "m"
+
+    both_after = ("WIN_TO_MAC", "MAC_TO_WIN")
+    for item in executed_plan or []:
+        path = item.get("path")
+        action = item.get("action")
+        if not path:
+            continue
+        if action in both_after:
+            present[path] = "wm"
+        elif action == "CONFLICT" and item.get("reason") != "modified_vs_deleted":
+            # 双端都保留（改名+拉取），两端确实都有
+            present[path] = "wm"
+        # 注意：modified_vs_deleted 冲突只能保留实际存在的那一侧，
+        # 若误记成 wm，下次运行会把唯一存活的副本判成「对端已删除」而隔离掉。
+    return present
+
+
 def save_baseline(win_manifest, mac_manifest, executed_plan=None):
     """合并双端清单为新基线（以同步成功后的状态为准）"""
     win_manifest = win_manifest or {}
@@ -49,6 +114,8 @@ def save_baseline(win_manifest, mac_manifest, executed_plan=None):
         if not entry.get("status") and path not in merged:
             merged[path] = entry
 
+    sides = _side_flags(win_manifest, mac_manifest, executed_plan)
+
     if executed_plan:
         for item in executed_plan:
             action = item.get("action")
@@ -59,6 +126,7 @@ def save_baseline(win_manifest, mac_manifest, executed_plan=None):
             if action in ("QUARANTINE_WIN", "QUARANTINE_MAC"):
                 # 已移入隔离区，基线中彻底剔除
                 merged.pop(path, None)
+                sides.pop(path, None)
             elif action == "WIN_TO_MAC":
                 if path in win_manifest and not win_manifest[path].get("status"):
                     merged[path] = win_manifest[path]
@@ -70,6 +138,30 @@ def save_baseline(win_manifest, mac_manifest, executed_plan=None):
                 if reason in ("both_deleted", "user_skipped_quarantine"):
                     # 已双端删除或用户主动跳过隔离，从基线中剔除
                     merged.pop(path, None)
+                    sides.pop(path, None)
+                elif reason == "both_same_content":
+                    # 两端已一致：以 Win 端记录为准刷新基线 hash
+                    if path in win_manifest and not win_manifest[path].get("status"):
+                        merged[path] = win_manifest[path]
+                    elif path in mac_manifest and not mac_manifest[path].get("status"):
+                        merged[path] = mac_manifest[path]
+                    sides[path] = "wm"
+
+    for path, entry in merged.items():
+        entry = dict(entry)  # 不就地污染调用方的 manifest
+        entry["sides"] = sides.get(path, "w")
+        w = win_manifest.get(path)
+        m = mac_manifest.get(path)
+        base_hash = entry.get("hash")
+        # 只有该侧内容与基线 hash 一致时，该侧的 size/mtime 才可作为下次扫描的
+        # hash 缓存凭据（见 project_for_side）；否则宁可不记，让它下次重算。
+        if w and not w.get("status") and w.get("hash") == base_hash:
+            entry["win_mtime"] = w.get("mtime")
+            entry["win_size"] = w.get("size")
+        if m and not m.get("status") and m.get("hash") == base_hash:
+            entry["mac_mtime"] = m.get("mtime")
+            entry["mac_size"] = m.get("size")
+        merged[path] = entry
 
     data = {
         "version": "2.0",
@@ -96,6 +188,7 @@ def reset_baseline_with_local(local_manifest):
     merged = {}
     for path, entry in (local_manifest or {}).items():
         if not entry.get("status"):
+            entry["sides"] = "w"  # 单端重建：无法证明曾在 Mac 存在，禁止据此传播删除
             merged[path] = entry
 
     data = {
@@ -123,6 +216,23 @@ ACTION_STYLE = {
 }
 
 
+def describe_remark(item):
+    """为动作生成一句人类可读的备注（冲突优先展示两端改动时间，便于取舍）。"""
+    action = item.get("action")
+    if action == "CONFLICT":
+        if item.get("reason") == "modified_vs_deleted":
+            if item.get("win_mtime"):
+                return "改/删冲突（Win 已改、Mac 已删）→ 需手动确认"
+            return "改/删冲突（Mac 已改、Win 已删）→ 需手动确认"
+        return (
+            f"Win {format_ts(item.get('win_mtime'))}  /  "
+            f"Mac {format_ts(item.get('mac_mtime'))}"
+        )
+    if item.get("reason") == "delete_unverified":
+        return "基线无法证明曾双端存在，未传播删除"
+    return item.get("reason", "") or item.get("conflict_name", "")
+
+
 def print_dry_run(plan, win_manifest, mac_manifest):
     counts = {}
     for item in plan:
@@ -137,7 +247,7 @@ def print_dry_run(plan, win_manifest, mac_manifest):
         if item["action"] == "SKIP":
             continue
         label, _ = ACTION_STYLE.get(item["action"], (item["action"], "white"))
-        remark = item.get("reason", "") or item.get("conflict_name", "")
+        remark = describe_remark(item)
         table.add_row(label, item["path"], remark)
 
     console.print()
@@ -264,9 +374,12 @@ def main():
     # 1. 提前加载 baseline —— 用作 mtime/size 缓存，避免重复 hash 计算
     baseline_for_cache = load_baseline()  # {path: {size,mtime,hash,...}}
 
-    # 2. 扫描本地（传入 prev_manifest 启用 mtime 缓存，典型提速 80%+）
+    # 2. 扫描本地（分侧投影：只用本侧记录过的 mtime 才做缓存凭据）
     console.print("\n[bold blue]● 扫描本地文件...[/]")
-    win_manifest = scanner.scan(win_root, exclude, text_ext, prev_manifest=baseline_for_cache)
+    win_manifest = scanner.scan(
+        win_root, exclude, text_ext,
+        prev_manifest=project_for_side(baseline_for_cache, "win"),
+    )
     console.print(f"  Win 端: {len(win_manifest)} 个文件")
 
     # 2. 连接 Mac 并扫描远端
@@ -282,7 +395,7 @@ def main():
     mac_app_dir = resolved.get("mac_app_dir", "/Users/bing/MyGithub/DuetFlow")
     mac_manifest = sftp.remote_scan(
         ssh, mac_root, exclude, text_ext,
-        prev_manifest=baseline_for_cache,
+        prev_manifest=project_for_side(baseline_for_cache, "mac"),
         mac_app_dir=mac_app_dir,
     )
     console.print(f"  Mac 端: {len(mac_manifest)} 个文件")
