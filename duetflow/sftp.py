@@ -19,11 +19,12 @@ def connect(resolved, timeout=8):
     host = resolved["host"]
     port = int(resolved.get("port", 22))
 
-    # 1. 快速 TCP 探针预检（超时 3 秒），若目标端口不可达直接报错，避免 paramiko 内部长等待
+    # 1. 快速 TCP 端口探针与底层连接建立（超时 3 秒）
     tcp_timeout = min(timeout, 3)
+    sock = None
     try:
-        with socket.create_connection((host, port), timeout=tcp_timeout):
-            pass
+        sock = socket.create_connection((host, port), timeout=tcp_timeout)
+        sock.settimeout(timeout)
     except socket.timeout:
         raise TimeoutError(f"连接超时 (目标 IP {host}:{port} 不可达或防火墙阻挡)")
     except ConnectionRefusedError:
@@ -32,9 +33,12 @@ def connect(resolved, timeout=8):
         raise OSError(f"无法连接到 {host}:{port}: {e}")
 
     # 2. 在线程池中执行 paramiko 连接，施加硬超时保护与连接异常自动清理
+    ssh = paramiko.SSHClient()
+    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    sftp_client = None
+
     def _do_connect():
-        ssh = paramiko.SSHClient()
-        ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        nonlocal sftp_client
         connect_kwargs = {
             "hostname": host,
             "port": port,
@@ -42,15 +46,19 @@ def connect(resolved, timeout=8):
             "timeout": timeout,
             "banner_timeout": timeout,
             "auth_timeout": timeout,
+            "sock": sock,
         }
         if resolved.get("key_path"):
             connect_kwargs["key_filename"] = str(Path(resolved["key_path"]).expanduser())
         try:
             ssh.connect(**connect_kwargs)
-            sftp = ssh.open_sftp()
-            return ssh, sftp
+            sftp_client = ssh.open_sftp()
+            return ssh, sftp_client
         except Exception:
-            ssh.close()
+            try:
+                ssh.close()
+            except Exception:
+                pass
             raise
 
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
@@ -58,8 +66,36 @@ def connect(resolved, timeout=8):
     try:
         return future.result(timeout=timeout)
     except concurrent.futures.TimeoutError:
+        # 发生超时立即强行关闭底层 socket 和 ssh，中断后台阻塞中的握手，防止孤儿连接和远端唤醒冲击
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            sock.close()
+        except Exception:
+            pass
+        try:
+            ssh.close()
+        except Exception:
+            pass
         executor.shutdown(wait=False, cancel_futures=True)
         raise TimeoutError(f"SSH 握手或认证超时 (超过 {timeout} 秒未响应)")
+    except Exception:
+        try:
+            if sftp_client:
+                sftp_client.close()
+        except Exception:
+            pass
+        try:
+            ssh.close()
+        except Exception:
+            pass
+        try:
+            sock.close()
+        except Exception:
+            pass
+        raise
     finally:
         executor.shutdown(wait=False)
 
@@ -120,16 +156,25 @@ def remote_scan(ssh, mac_root, exclude_patterns, text_extensions, prev_manifest=
     return json.loads(out)
 
 
-def upload(sftp, local_path, remote_path):
-    """上传本地文件到 Mac"""
+def upload(sftp, local_path, remote_path, verify=True):
+    """上传本地文件到 Mac（默认校验落地大小，防止半截文件被当成同步成功）"""
     _sftp_makedirs(sftp, str(PurePosixPath(remote_path).parent))
-    sftp.put(str(local_path), remote_path)
+    sftp.put(str(local_path), remote_path, confirm=False)
+    if verify:
+        _verify_size(sftp.stat(remote_path).st_size, Path(local_path).stat().st_size, remote_path)
 
 
-def download(sftp, remote_path, local_path):
-    """从 Mac 下载文件到本地"""
+def download(sftp, remote_path, local_path, verify=True):
+    """从 Mac 下载文件到本地（默认校验落地大小）"""
     Path(local_path).parent.mkdir(parents=True, exist_ok=True)
     sftp.get(remote_path, str(local_path))
+    if verify:
+        _verify_size(Path(local_path).stat().st_size, sftp.stat(remote_path).st_size, str(local_path))
+
+
+def _verify_size(actual, expected, target):
+    if actual != expected:
+        raise OSError(f"传输不完整：{target} 实际 {actual} 字节，应为 {expected} 字节")
 
 
 def remote_quarantine(ssh, remote_path, remote_trash_root):
@@ -151,18 +196,37 @@ def _quote(s):
     return "'" + s.replace("'", "'\\''") + "'"
 
 
-def _sftp_makedirs(sftp, remote_dir):
-    """递归创建远端目录"""
+def _sftp_makedirs(sftp, remote_dir, known_dirs=None):
+    """递归创建远端目录，使用内存集合缓存避免重复 RPC 往返"""
+    if known_dirs is None:
+        dirs_set = getattr(sftp, "_known_remote_dirs", None)
+        if not isinstance(dirs_set, set):
+            dirs_set = set()
+            try:
+                sftp._known_remote_dirs = dirs_set
+            except Exception:
+                pass
+        known_dirs = dirs_set
+
+    remote_dir_str = str(PurePosixPath(remote_dir))
+    if remote_dir_str in known_dirs or remote_dir_str in ("/", "."):
+        return
+
     parts = PurePosixPath(remote_dir).parts
     cur = ""
     for part in parts:
         cur = str(PurePosixPath(cur) / part) if cur else part
+        if cur in known_dirs:
+            continue
         try:
             sftp.mkdir(cur)
+            known_dirs.add(cur)
         except OSError:
             try:
                 st = sftp.stat(cur)
                 if not _stat.S_ISDIR(st.st_mode):
                     raise OSError(f"远端路径已存在但不是目录: {cur}")
+                known_dirs.add(cur)
             except FileNotFoundError:
                 raise OSError(f"无法创建远端目录: {cur}")
+    known_dirs.add(remote_dir_str)
