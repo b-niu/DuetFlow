@@ -279,7 +279,7 @@ def print_dry_run(plan, win_manifest, mac_manifest):
 def execute(plan, cfg, ssh, sftp_client, win_root, mac_root):
     quarantine_days = cfg.get("safety", {}).get("quarantine_days", 30)
 
-    for item in plan:
+    for item in trash.transfers_first(plan):
         action = item["action"]
         path = item["path"]
         local_full = Path(win_root) / path
@@ -416,17 +416,14 @@ def main():
     plan = merge.three_way_merge(win_manifest, mac_manifest, baseline)
 
     # 5. 熔断检查
-    triggered, q_count, ratio = trash.circuit_breaker_check(plan, (len(win_manifest), len(mac_manifest)), cb_ratio)
-    if triggered:
-        console.print(Panel(
-            f"[bold red]⚠ 熔断触发！待隔离 {q_count} 个文件（最高单端比例 {ratio:.1%}），超出安全阈值。\n本次同步已中止，请检查后手动确认。[/]",
-            border_style="red",
-        ))
+    print_dry_run(plan, win_manifest, mac_manifest)
+    warning, blocked = trash.review_summary(plan, win_manifest, mac_manifest, cb_ratio)
+    if warning:
+        console.print(warning, style="bold red", markup=False)
+    if blocked:
+        console.print("禁止整端清空，请检查同步目录。")
         ssh.close()
         sys.exit(1)
-
-    # 6. Dry-run 打印
-    print_dry_run(plan, win_manifest, mac_manifest)
 
     active = [a for a in plan if a["action"] != "SKIP"]
     if not active:
@@ -435,13 +432,15 @@ def main():
         return
 
     # 7. 用户确认
-    console.print("\n[bold]回车确认执行，输入 q 取消：[/] ", end="")
+    count = sum(i["action"] in ("QUARANTINE_WIN", "QUARANTINE_MAC") for i in active)
+    prompt = "输入待隔离总数确认执行，其他输入取消" if warning else "回车确认执行，输入 q 取消"
+    console.print(f"\n[bold]{prompt}：[/] ", end="")
     try:
         ans = input()
     except (KeyboardInterrupt, EOFError):
         ans = "q"
 
-    if ans.strip().lower() == "q":
+    if ans.strip() != (str(count) if warning else ""):
         console.print("[yellow]已取消。[/]")
         ssh.close()
         return

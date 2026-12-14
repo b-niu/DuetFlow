@@ -1,6 +1,8 @@
 """隔离区管理：本地隔离、熔断检查、过期清理。"""
 
 import os
+import unicodedata
+from collections import Counter
 import shutil
 from tempfile import mkdtemp
 from datetime import datetime, timedelta
@@ -45,6 +47,62 @@ def circuit_breaker_check(action_plan, total_files, max_ratio=0.20, max_count=No
         if count >= size or (count > 5 and ratio > max_ratio):
             triggered = True
     return triggered, total, peak
+
+
+def review_summary(plan, win, mac, max_ratio=0.20):
+    """按方向配对可能的搬移，仅供人工审核，不降低熔断等级。"""
+    triggered, count, peak = circuit_breaker_check(plan, (len(win), len(mac)), max_ratio)
+    if not triggered:
+        return "", False
+
+    lines = [f"待隔离 {count} 个文件，最高单端比例 {peak:.1%}。"]
+    for side, source, target, transfer in (
+        ("MAC", win, mac, "WIN_TO_MAC"),
+        ("WIN", mac, win, "MAC_TO_WIN"),
+    ):
+        paths = [i["path"] for i in plan if i["action"] == "QUARANTINE_" + side]
+        if not paths:
+            continue
+        candidates = Counter()
+        for item in plan:
+            path = item["path"]
+            if item["action"] == transfer and path not in target:
+                entry = source[path]
+                if entry.get("hash"):
+                    candidates[entry["hash"], entry["size"]] += 1
+        unmatched = Counter()
+        for path in paths:
+            entry = target[path]
+            key = entry.get("hash"), entry.get("size")
+            if candidates[key]:
+                candidates[key] -= 1
+            else:
+                unmatched[path.partition("/")[0]] += 1
+        lines.append(f"{side} 隔离 {len(paths)}，疑似移动 {len(paths) - unmatched.total()}，"
+                     f"未配对 {unmatched.total()}。")
+        if unmatched:
+            lines.append("未配对最多的目录或文件：" + "、".join(
+                f"{name} ({n})" for name, n in unmatched.most_common(5)))
+    lines.append("大小和前缀指纹仅供参考，不能证明内容完全一致。")
+    return "\n".join(lines), peak >= 1.0
+
+
+def transfers_first(plan):
+    """传输失败时保留旧路径，阻止大小写或 Unicode 等价路径误隔离。"""
+    def canonical(path):
+        return unicodedata.normalize("NFC", path).casefold()
+
+    writes = {canonical(i["path"]) for i in plan
+              if i["action"] in ("WIN_TO_MAC", "MAC_TO_WIN")}
+    first, last = [], []
+    for item in plan:
+        if item["action"] in ("QUARANTINE_WIN", "QUARANTINE_MAC"):
+            if canonical(item["path"]) in writes:
+                raise ValueError(f"隔离路径与传输路径可能指向同一文件，请先检查：{item['path']}")
+            last.append(item)
+        else:
+            first.append(item)
+    return first + last
 
 
 def purge_expired(win_root, quarantine_days=30):
