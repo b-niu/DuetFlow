@@ -23,7 +23,9 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QInputDialog,
     QMessageBox,
+    QMenu,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -557,23 +559,12 @@ class SyncThread(QThread):
 
             # 熔断检查
             cb = cfg.get("safety", {}).get("circuit_breaker", {})
-            triggered, q_count, ratio = trash.circuit_breaker_check(
-                plan,
-                (len(win_mf), len(mac_mf)),
-                cb.get("max_ratio", 0.20),
-            )
             self._win_manifest = win_mf
             self._mac_manifest = mac_mf
-
-            if triggered:
-                self.log.emit(
-                    f"[熔断] 待隔离 {q_count} 个文件 (最高单端比例 {ratio:.1%})，超出安全阈值！已中止同步。"
-                )
-                self.done.emit(
-                    False,
-                    f"触发防误删熔断：待隔离 {q_count} 个文件（最高单端比例 {ratio:.1%}），超出安全阈值。\n请检查文件变动后重试。",
-                )
-                return
+            warning, blocked = trash.review_summary(plan, win_mf, mac_mf, cb.get("max_ratio", 0.20))
+            if warning:
+                self.log.emit("[防误删审核] " + warning)
+                self.log.emit("整端清空禁止执行，请在审核时调整。" if blocked else "超出比例，审核后需要二次确认。")
 
             self.plan_ready.emit(plan)
 
@@ -600,7 +591,7 @@ class SyncThread(QThread):
             local_root = r["local_root"]
             remote_root = r["remote_root"]
             is_win = r["is_win"]
-            plan = self.approved_plan
+            plan = trash.transfers_first(self.approved_plan)
             total = len(plan)
 
             import shutil as _shutil
@@ -964,7 +955,8 @@ class DeletionReviewDialog(QDialog):
         self.setWindowTitle("🗑 文件删除审核 — 人工确认")
         self.resize(1000, 560)
         self._quarantine_items = quarantine_items
-        self._combos = []  # list of (item_dict, QComboBox)
+        self._options = ("同步隔离", "误删恢复", "暂不处理")
+        self._choices = [0] * len(quarantine_items)
         self.resolved_plan_updates = {}  # {path: updated_item_dict}
 
         self._build_ui()
@@ -977,7 +969,7 @@ class DeletionReviewDialog(QDialog):
         # 头部提示
         tip_lbl = QLabel(
             "<b>检测到以下文件在对端已不存在：</b><br>"
-            "<font color='#64748b'>这可能是对端主动删除了文件，也可能是程序或人工误删。请逐项确认处置方式：</font>"
+            "<font color='#64748b'>这可能是对端主动删除了文件，也可能是程序或人工误删。点击处理动作可修改单项选择。</font>"
         )
         tip_lbl.setWordWrap(True)
         layout.addWidget(tip_lbl)
@@ -988,17 +980,17 @@ class DeletionReviewDialog(QDialog):
 
         all_quarantine_btn = QPushButton("一键全部隔离/删除")
         all_quarantine_btn.setObjectName("flat")
-        all_quarantine_btn.clicked.connect(lambda: self._set_all_combo_index(0))
+        all_quarantine_btn.clicked.connect(lambda: self._set_all_choices(0))
         btn_bar.addWidget(all_quarantine_btn)
 
         all_restore_btn = QPushButton("一键全部误删恢复")
         all_restore_btn.setObjectName("flat")
-        all_restore_btn.clicked.connect(lambda: self._set_all_combo_index(1))
+        all_restore_btn.clicked.connect(lambda: self._set_all_choices(1))
         btn_bar.addWidget(all_restore_btn)
 
         all_skip_btn = QPushButton("一键全部暂不处理")
         all_skip_btn.setObjectName("flat")
-        all_skip_btn.clicked.connect(lambda: self._set_all_combo_index(2))
+        all_skip_btn.clicked.connect(lambda: self._set_all_choices(2))
         btn_bar.addWidget(all_skip_btn)
 
         btn_bar.addStretch()
@@ -1019,6 +1011,8 @@ class DeletionReviewDialog(QDialog):
         self._table.verticalHeader().setDefaultSectionSize(32)
         self._table.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
 
+        self._table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self._table.cellClicked.connect(self._choose_action)
         for row, item in enumerate(self._quarantine_items):
             path = item["path"]
             action = item["action"]
@@ -1036,22 +1030,7 @@ class DeletionReviewDialog(QDialog):
             src_item.setForeground(QColor(WARNING_YELLOW))
             self._table.setItem(row, 1, src_item)
 
-            cb = QComboBox()
-            cb.addItem("🗑 同步隔离 (确认删除)", "QUARANTINE")
-            cb.addItem("🔄 误删恢复 (补回对端)", "RESTORE")
-            cb.addItem("⏸ 暂不处理 (跳过)", "SKIP")
-            cb.setCurrentIndex(0)  # 默认隔离
-            # 处理动作下拉框必须清晰可读：给足宽度并单独设置样式，
-            # 避免被表格单元格样式/列宽压成"进度条"。
-            cb.setMinimumWidth(180)
-            cb.setStyleSheet(
-                "QComboBox { background-color: #f8fafc; border: 1px solid #e2e8f0;"
-                " border-radius: 6px; padding: 5px 8px; font-size: 12px; color: #0f172a; }"
-                "QComboBox::drop-down { border: none; width: 22px; }"
-            )
-
-            self._combos.append((item, cb))
-            self._table.setCellWidget(row, 2, cb)
+            self._table.setItem(row, 2, QTableWidgetItem(self._options[0] + "  ▾"))
 
         layout.addWidget(self._table, 1)
 
@@ -1064,21 +1043,37 @@ class DeletionReviewDialog(QDialog):
         cancel_btn.clicked.connect(self.reject)
         bottom_bar.addWidget(cancel_btn)
 
-        confirm_btn = QPushButton("确认并开始执行")
+        confirm_btn = QPushButton("确认审核结果")
         confirm_btn.setObjectName("success")
         confirm_btn.clicked.connect(self._on_confirm)
         bottom_bar.addWidget(confirm_btn)
 
         layout.addLayout(bottom_bar)
 
-    def _set_all_combo_index(self, index):
-        for _, cb in self._combos:
-            cb.setCurrentIndex(index)
+    def _choose_action(self, row, column):
+        if column != 2:
+            return
+        menu = QMenu(self)
+        actions = [menu.addAction(label) for label in self._options]
+        cell = self._table.item(row, column)
+        point = self._table.visualItemRect(cell).bottomLeft()
+        selected = menu.exec(self._table.viewport().mapToGlobal(point))
+        if selected:
+            self._set_choice(row, actions.index(selected))
+        menu.deleteLater()
+
+    def _set_choice(self, row, index):
+        self._choices[row] = index
+        self._table.item(row, 2).setText(self._options[index] + "  ▾")
+
+    def _set_all_choices(self, index):
+        for row in range(len(self._choices)):
+            self._set_choice(row, index)
 
     def _on_confirm(self):
         self.resolved_plan_updates = {}
-        for item, cb in self._combos:
-            opt = cb.currentData()
+        for item, choice in zip(self._quarantine_items, self._choices, strict=True):
+            opt = ("QUARANTINE", "RESTORE", "SKIP")[choice]
             orig_action = item["action"]
             path = item["path"]
 
@@ -2114,6 +2109,23 @@ class MainWindow(QWidget):
                 self._append_log("用户取消了文件删除审核，同步中断。")
                 return
 
+        remaining = sum(i["action"] in ("QUARANTINE_WIN", "QUARANTINE_MAC") for i in active)
+        if remaining:
+            cb = self._cfg.get("safety", {}).get("circuit_breaker", {})
+            warning, blocked = trash.review_summary(
+                active, self._last_win_manifest, self._last_mac_manifest, cb.get("max_ratio", 0.20)
+            )
+            if blocked:
+                QMessageBox.critical(self, "禁止整端清空", warning + "\n请重新审核或检查同步目录。")
+                return
+            if warning:
+                answer, ok = QInputDialog.getText(
+                    self, "大批量隔离确认", warning + "\n确认已核对并同意隔离，请输入待隔离总数："
+                )
+                if not ok or answer.strip() != str(remaining):
+                    self._append_log("未确认批量隔离，本次未执行。")
+                    return
+
         # 过滤可能全部变为了 SKIP 的情况
         active_to_run = [a for a in active if a["action"] != "SKIP"]
         if not active_to_run:
@@ -2156,7 +2168,7 @@ class MainWindow(QWidget):
                 mac_manifest = getattr(scan_worker, "_mac_manifest", None)
 
         thread = SyncThread(
-            self._cfg, do_execute=True, approved_plan=active_to_run,
+            self._cfg, do_execute=True, approved_plan=active,
             win_manifest=win_manifest, mac_manifest=mac_manifest,
             parent=self,
         )
