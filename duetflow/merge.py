@@ -26,6 +26,24 @@ def _is_skipped(entry):
     return entry.get("status") in ("SKIPPED_LOCKED", "SKIPPED_ILLEGAL_CHAR")
 
 
+def _same_content(a, b):
+    """两端内容是否一致（hash 相同）。任一缺 hash 视为不可判定。"""
+    if not a or not b:
+        return False
+    ha, hb = a.get("hash"), b.get("hash")
+    return bool(ha) and ha == hb
+
+
+def _both_sides_seen(base_entry):
+    """基线记录是否证明该文件当时同时存在于 Windows 与 Mac 两端。
+
+    仅当两端都见过，才能把「一端消失」解释为真正的删除；否则（如 baseline 由
+    Windows 单端重建）会把「Mac 从来就没有过」误判成「Mac 删除了」，
+    进而反向删掉 Windows 上的唯一副本。缺失 sides 字段的旧基线一律视为不可判定。
+    """
+    return (base_entry or {}).get("sides") == "wm"
+
+
 def three_way_merge(win_manifest, mac_manifest, baseline):
     """
     三路合并。baseline 为上次同步快照的 files dict（可以为 {}，即冷启动 init 模式）。
@@ -71,6 +89,13 @@ def three_way_merge(win_manifest, mac_manifest, baseline):
         win_deleted = not win_exists and base_exists
         mac_deleted = not mac_exists and base_exists
 
+        # Case 0: 双端内容已经一致 —— 基线陈旧（如被 rsync 同步过、或改了又改回去）
+        # 不代表有冲突，实际无需任何动作，只需刷新基线。
+        # 缺这一步会让「两端同改且改成一样」被误判为 CONFLICT。
+        if _same_content(win, mac):
+            plan.append({"action": "SKIP", "path": path, "reason": "both_same_content"})
+            continue
+
         # Case 1: 均未变
         if not win_changed and not mac_changed and not win_deleted and not mac_deleted:
             plan.append({"action": "SKIP", "path": path, "reason": "unchanged"})
@@ -95,16 +120,35 @@ def three_way_merge(win_manifest, mac_manifest, baseline):
             else:
                 conflict_path = f"{path}_conflict_{ts}"
             plan.append(
-                {"action": "CONFLICT", "path": path, "conflict_name": conflict_path}
+                {
+                    "action": "CONFLICT",
+                    "path": path,
+                    "conflict_name": conflict_path,
+                    "win_mtime": win.get("mtime"),
+                    "mac_mtime": mac.get("mtime"),
+                    "win_size": win.get("size"),
+                    "mac_size": mac.get("size"),
+                }
             )
 
         # Case 5: Win 删除，Mac 未变
         elif win_deleted and not mac_changed:
-            plan.append({"action": "QUARANTINE_MAC", "path": path})
+            if _both_sides_seen(base):
+                plan.append({"action": "QUARANTINE_MAC", "path": path})
+            else:
+                # 基线无法证明该文件曾经同时在两端 → 不做删除传播，只报告
+                plan.append(
+                    {"action": "SKIP", "path": path, "reason": "delete_unverified"}
+                )
 
         # Case 6: Mac 删除，Win 未变
         elif mac_deleted and not win_changed:
-            plan.append({"action": "QUARANTINE_WIN", "path": path})
+            if _both_sides_seen(base):
+                plan.append({"action": "QUARANTINE_WIN", "path": path})
+            else:
+                plan.append(
+                    {"action": "SKIP", "path": path, "reason": "delete_unverified"}
+                )
 
         # Case 7: Win 修改 + Mac 删除 (或反向) -> 保留修改版，报告冲突
         elif win_changed and mac_deleted:
@@ -114,6 +158,8 @@ def three_way_merge(win_manifest, mac_manifest, baseline):
                     "path": path,
                     "reason": "modified_vs_deleted",
                     "conflict_name": path,
+                    "win_mtime": (win or {}).get("mtime"),
+                    "mac_mtime": None,  # Mac 端已不存在
                 }
             )
         elif mac_changed and win_deleted:
@@ -123,6 +169,8 @@ def three_way_merge(win_manifest, mac_manifest, baseline):
                     "path": path,
                     "reason": "modified_vs_deleted",
                     "conflict_name": path,
+                    "win_mtime": None,  # Win 端已不存在
+                    "mac_mtime": (mac or {}).get("mtime"),
                 }
             )
 
