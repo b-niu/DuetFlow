@@ -19,11 +19,11 @@
 
 | 序号 | 文件 | 涵盖内容 |
 |---|--------|----------|
-| 01 | [FLOWCHART_01_STARTUP.md](FLOWCHART_01_STARTUP.md) | 系统启动、配置文件读取及 SSH 连接解析 |
-| 02 | [FLOWCHART_02_SCAN.md](FLOWCHART_02_SCAN.md) | 本地扫描、远程扫描、Baseline 读取及冷启动状态判断 |
-| 03 | [FLOWCHART_03_MERGE.md](FLOWCHART_03_MERGE.md) | 三路合并引擎计算流程 |
-| 04 | [FLOWCHART_04_EXECUTION.md](FLOWCHART_04_EXECUTION.md) | 熔断校验、Dry-run 展示、用户确认及同步任务执行 |
-| 05 | [FLOWCHART_05_REFERENCE.md](FLOWCHART_05_REFERENCE.md) | 数据结构与安全防护说明 |
+| 01 | [flowchart_01_startup.md](flowchart_01_startup.md) | 系统启动、配置文件读取及 SSH 连接解析 |
+| 02 | [flowchart_02_scan.md](flowchart_02_scan.md) | 本地扫描、远程扫描、Baseline 读取及冷启动状态判断 |
+| 03 | [flowchart_03_merge.md](flowchart_03_merge.md) | 三路合并引擎计算流程 |
+| 04 | [flowchart_04_execution.md](flowchart_04_execution.md) | 熔断校验、Dry-run 展示、用户确认及同步任务执行 |
+| 05 | [flowchart_05_reference.md](flowchart_05_reference.md) | 数据结构与安全防护说明 |
 
 ## 流程顺序
 

@@ -20,5 +20,5 @@ flowchart TD
     auto_detect_key --> done[cfg._resolved 填充完毕\n返回 cfg 字典]
 ```
 
-[返回索引](FLOWCHART.md)
+[返回索引](flowchart.md)
 

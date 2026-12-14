@@ -62,5 +62,5 @@ flowchart TD
 | 判定策略 | 取双端并集，以修改时间确定传输方向 | 基于 Baseline 进行三路比对 |
 | 依据 | 文件修改时间 (mtime) | 文件哈希 (hash) |
 
-[返回索引](FLOWCHART.md)
+[返回索引](flowchart.md)
 

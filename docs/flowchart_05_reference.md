@@ -81,5 +81,5 @@ flowchart LR
 | L3 | 熔断机制 | 待隔离数量达到阀值时终止执行 |
 | L4 | Dry-run 机制 | 传输前展示变动计划等待确认 |
 
-[返回索引](FLOWCHART.md)
+[返回索引](flowchart.md)
 

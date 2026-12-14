@@ -58,4 +58,4 @@ sequenceDiagram
 
 ---
 
-[返回索引](FLOWCHART.md)
+[返回索引](flowchart.md)
